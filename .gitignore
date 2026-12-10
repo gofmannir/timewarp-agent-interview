@@ -1,0 +1,11 @@
+.env
+.run/
+.venv/
+.tools/
+timewarp/
+interviewer/
+.playwright-mcp/
+.ashhd/
+__pycache__/
+*.pyc
+.DS_Store
