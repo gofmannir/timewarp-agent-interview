@@ -1,9 +1,10 @@
 """The browser tools the model uses to read and search the Wiki, News and Shop sites."""
 
+import ast
 import base64
 import math
 import re
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from twkit import Sites
 
@@ -28,6 +29,12 @@ SHOP_TOTAL_PATTERN = r"(?:Showing \d+-\d+ of|Total results:) (\d[\d,]*)"
 
 NEWS_LINKS = 'a[href^="/news/"]'
 SHOP_LINKS = 'a[href*="/item_page/"]'
+OPTION_RADIOS = 'input[type="radio"]'
+BUY_FORM = 'form[action*="/done/"]'
+# A line of its own, so that a product id or a word inside a sentence is not taken for the code.
+CODE_PATTERN = r"(?m)^\s*([A-Z0-9]{10})\s*$"
+# How the shop writes "no options chosen" at the end of a product URL: a quoted {}.
+NO_OPTIONS_SEGMENT = "%7B%7D"
 # The session is the first part of a shop path, or the one right after the route name.
 SHARED_SESSION_IN_PATH = r"^(/[a-z_]+)?/abc(?=/|$)"
 
@@ -118,6 +125,18 @@ def _number_schema(description):
     return {"type": "integer", "description": description}
 
 
+def _boolean_schema(description):
+    return {"type": "boolean", "description": description}
+
+
+def _options_schema(description):
+    return {
+        "type": "object",
+        "additionalProperties": {"type": "string"},
+        "description": description,
+    }
+
+
 def _tool_schema(name, description, properties, required):
     return {
         "name": name,
@@ -174,6 +193,32 @@ TOOL_SCHEMAS = [
         {"number": _number_schema("Number shown in square brackets")},
         ["number"],
     ),
+    _tool_schema(
+        "fill",
+        "Write text in the field with this number on the current page. It does not submit "
+        "the form: click its button afterwards.",
+        {
+            "number": _number_schema("Number of the field, shown in square brackets"),
+            "text": _text_schema("Text to write, it replaces what is in the field"),
+        },
+        ["number", "text"],
+    ),
+    _tool_schema(
+        "place_order",
+        "Buy one product of the shop and get the confirmation code. Use it only when the "
+        "question asks for an order. Pass the options that the question asks for. If the "
+        "question does not specify them, set without_options to true instead of picking "
+        "values yourself. Nothing is ordered if an option is missing or does not exist: "
+        "the answer then lists the available values.",
+        {
+            "product_url": _text_schema("URL of the product page"),
+            "options": _options_schema(
+                'Option names and values as shown on the product page, like {"color": "red"}'
+            ),
+            "without_options": _boolean_schema("Order without choosing any option"),
+        },
+        ["product_url"],
+    ),
 ]
 
 
@@ -204,9 +249,9 @@ class BrowserTools:
         return self._read_part(int(part))
 
     def click(self, number: int) -> str:
-        element = self.page.locator(f'[data-agent-id="{int(number)}"]')
+        element = self._numbered_element(number)
         if element.count() == 0:
-            return f"ERROR: there is no element [{number}] on this page, read it again with open_page"
+            return self._missing_element(number)
 
         self.popups.clear()
         self.blocked_url = None
@@ -228,6 +273,52 @@ class BrowserTools:
             )
         self.page.wait_for_load_state()
         return self._read_part(1)
+
+    def fill(self, number: int, text: str) -> str:
+        element = self._numbered_element(number)
+        if element.count() == 0:
+            return self._missing_element(number)
+        element.fill(str(text))
+        return f'Wrote "{text}" in field [{number}]. To submit, click the button of the form.'
+
+    def place_order(
+        self, product_url: str, options: dict | None = None, without_options: bool = False
+    ) -> str:
+        options = options or {}
+        if without_options and options:
+            return "ERROR: pass either options or without_options=True, not both"
+
+        url = self._clean_product_url(product_url)
+        if url is None:
+            return "ERROR: this is not the URL of a shop product page, nothing was ordered"
+        self.page.goto(url)
+        if not self._is_on_product(url):
+            return "ERROR: this product page cannot be opened, nothing was ordered"
+
+        available = self._read_options()
+        chosen = {}
+        if not without_options:
+            problem = self._find_option_problem(options, available)
+            if problem:
+                return self._refuse_order(problem, available)
+            chosen = self._match_values(options, available)
+            for name, value in chosen.items():
+                if not self._choose_option(name, value):
+                    return f"ERROR: cannot choose {name}={value}, nothing was ordered"
+
+        # The last check before buying: a value with "/" for example breaks the shop page.
+        if not self._is_on_product(url) or self._options_in_buy_form() != chosen:
+            return "ERROR: the shop did not keep the chosen options, nothing was ordered"
+        product = self.page.title()
+        code = self._buy()
+        if code is None:
+            return "ERROR: the order was sent but no confirmation code can be read"
+        return (
+            f"Order placed. Confirmation code: {code}\n"
+            f"Product: {product}\n"
+            f"URL: {url}\n"
+            f"Options: {self._describe_options(chosen)}"
+        )
 
     def find_in_page(self, text: str) -> str:
         wanted = " ".join(text.split())
@@ -279,6 +370,8 @@ class BrowserTools:
             "find_in_page": self.find_in_page,
             "page_exists": self.page_exists,
             "click": self.click,
+            "fill": self.fill,
+            "place_order": self.place_order,
         }
         if name not in tools:
             return f"ERROR: unknown tool {name}"
@@ -289,6 +382,99 @@ class BrowserTools:
             lines = str(error).strip().splitlines()
             message = lines[0] if lines else type(error).__name__
             return f"ERROR: {message}"
+
+    def _numbered_element(self, number):
+        return self.page.locator(f'[data-agent-id="{int(number)}"]')
+
+    def _missing_element(self, number):
+        return f"ERROR: there is no element [{number}] on this page, read it again with open_page"
+
+    def _clean_product_url(self, product_url):
+        url = self._prepare_url(product_url)
+        parts = urlsplit(url)
+        # /item_page/<session>/<ASIN>/<keywords>/<page>/<options>
+        segments = parts.path.split("/")
+        is_shop = parts.netloc == urlsplit(self.shop_url).netloc
+        if not is_shop or len(segments) != 7 or segments[1] != "item_page":
+            return None
+        # Options already in the URL would be ordered without being asked for.
+        segments[6] = NO_OPTIONS_SEGMENT
+        return parts._replace(path="/".join(segments)).geturl()
+
+    def _is_on_product(self, product_url):
+        product_path = urlsplit(product_url).path.split("/")[:4]
+        current_path = urlsplit(self.page.url).path.split("/")[:4]
+        return current_path == product_path and self.page.locator(BUY_FORM).count() == 1
+
+    def _read_options(self):
+        options = {}
+        for radio in self.page.locator(OPTION_RADIOS).all():
+            name = radio.get_attribute("name")
+            options.setdefault(name, []).append(radio.get_attribute("value"))
+        return options
+
+    def _find_option_problem(self, options, available):
+        for name, value in options.items():
+            if name not in available:
+                return f"there is no option '{name}'"
+            if self._find_value(value, available[name]) is None:
+                return f"'{value}' is not a value of {name}"
+        missing = [name for name in available if name not in options]
+        if missing:
+            return "no value given for " + ", ".join(missing)
+        return None
+
+    def _find_value(self, wanted, values):
+        for value in values:
+            if value.strip().lower() == str(wanted).strip().lower():
+                return value
+        return None
+
+    def _match_values(self, options, available):
+        # The shop needs each value spelled exactly as on the page.
+        chosen = {}
+        for name, value in options.items():
+            chosen[name] = self._find_value(value, available[name])
+        return chosen
+
+    def _refuse_order(self, problem, available):
+        lines = [f"NOT ORDERED: {problem}."]
+        if not available:
+            lines.append("This product has no options, order it with without_options=True.")
+        else:
+            lines.append("Available options:")
+        for name, values in available.items():
+            lines.append(f"{name}: {', '.join(values)}")
+        return "\n".join(lines)
+
+    def _choose_option(self, name, value):
+        # Comparing attributes avoids building a selector from values that contain quotes.
+        for radio in self.page.locator(OPTION_RADIOS).all():
+            if radio.get_attribute("name") == name and radio.get_attribute("value") == value:
+                # Choosing a radio loads the product page again with that option added.
+                with self.page.expect_navigation():
+                    radio.click()
+                return True
+        return False
+
+    def _options_in_buy_form(self):
+        action = self.page.locator(BUY_FORM).get_attribute("action")
+        # /done/<session>/<ASIN>/<options>, where the options may contain more slashes.
+        options_text = unquote(action.split("/", 4)[4])
+        return ast.literal_eval(options_text)
+
+    def _buy(self):
+        self.page.locator(BUY_FORM).locator('button, input[type="submit"]').click()
+        self.page.wait_for_url("**/done/**")
+        codes = re.findall(CODE_PATTERN, self.page.inner_text("body"))
+        if len(codes) != 1:
+            return None
+        return codes[0]
+
+    def _describe_options(self, chosen):
+        if not chosen:
+            return "none"
+        return ", ".join(f"{name}={value}" for name, value in chosen.items())
 
     def _remember_popup(self, popup):
         self.popups.append(popup)

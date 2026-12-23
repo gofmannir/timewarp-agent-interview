@@ -171,7 +171,7 @@ def test_schemas_match_methods(tools):
     for schema in TOOL_SCHEMAS:
         assert schema["description"] and schema["input_schema"]["type"] == "object"
         assert callable(getattr(tools, schema["name"]))
-    assert len(TOOL_SCHEMAS) == 5
+    assert len(TOOL_SCHEMAS) == 7
 
 
 def test_result_without_date_or_price(tools):
