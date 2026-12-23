@@ -37,7 +37,9 @@ Rules:
 - respect positions exactly as listed (first, third, last and so on).
 - check every condition in the question before acting.
 - order only if the question asks for it.
-- the first sentence of the answer must contain the requested information.
+- start the answer with the final result: the first sentence must give everything the question asks for.
+- if the question asks yes or no, or whether something exists, the first word is Yes or No.
+- put the checks and the steps you followed after the first sentence, never before it.
 - If the information, page or product does not exist on the sites, say so clearly.
 - For an order, include the confirmation code and state which options were left unset."""
 
@@ -46,7 +48,12 @@ FINISH_TOOL = {
     "description": "Give the final answer to the question. This ends the task.",
     "input_schema": {
         "type": "object",
-        "properties": {"answer": {"type": "string", "description": "The final answer"}},
+        "properties": {
+            "answer": {
+                "type": "string",
+                "description": "The final result in the first sentence, then the explanation",
+            }
+        },
         "required": ["answer"],
     },
 }
