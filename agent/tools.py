@@ -3,6 +3,7 @@
 import ast
 import base64
 import math
+import posixpath
 import re
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
@@ -35,6 +36,7 @@ BUY_FORM = 'form[action*="/done/"]'
 CODE_PATTERN = r"(?m)^\s*([A-Z0-9]{10})\s*$"
 # How the shop writes "no options chosen" at the end of a product URL: a quoted {}.
 NO_OPTIONS_SEGMENT = "%7B%7D"
+BUY_REFUSAL = "to buy, use place_order"
 # The session is the first part of a shop path, or the one right after the route name.
 SHARED_SESSION_IN_PATH = r"^(/[a-z_]+)?/abc(?=/|$)"
 
@@ -258,7 +260,7 @@ class BrowserTools:
             return self._missing_element(number)
         # Buying only through place_order keeps its checks from being skipped.
         if self._is_in_buy_form(element):
-            return "ERROR: to buy, use place_order"
+            return f"ERROR: {BUY_REFUSAL}"
 
         self.popups.clear()
         self.blocked_url = None
@@ -267,6 +269,9 @@ class BrowserTools:
         # A new tab is reported slightly after the click returns.
         self.page.wait_for_timeout(POPUP_WAIT_MS)
 
+        if self.blocked_url and self._is_done_url(self.blocked_url):
+            self._close_popups()
+            return f"ERROR: {BUY_REFUSAL}"
         if self.popups:
             popup = self.popups[0]
             popup.wait_for_load_state()
@@ -530,7 +535,9 @@ class BrowserTools:
     def _filter_request(self, route):
         request = route.request
         is_local = urlsplit(request.url).netloc in self.allowed_hosts
-        if not is_local and request.is_navigation_request():
+        # A GET on a /done/ URL completes an order. The buy button of place_order sends a POST.
+        is_done_visit = request.method == "GET" and self._is_done_url(request.url)
+        if request.is_navigation_request() and (not is_local or is_done_visit):
             self.blocked_url = request.url
             # "aborted" keeps the current page instead of showing the browser error page.
             route.abort("aborted")
@@ -550,6 +557,9 @@ class BrowserTools:
         if parts.netloc != urlsplit(self.shop_url).netloc:
             return url
 
+        if self._is_done_url(url):
+            raise ValueError(BUY_REFUSAL)
+
         self._open_shop_session()
         # The shop redirects its bare root to the shared session.
         if parts.path in ("", "/"):
@@ -557,6 +567,18 @@ class BrowserTools:
         else:
             path = re.sub(SHARED_SESSION_IN_PATH, rf"\g<1>/{self.shop_session}", parts.path)
         return parts._replace(path=path).geturl()
+
+    def _is_done_url(self, url):
+        parts = urlsplit(url)
+        if parts.netloc != urlsplit(self.shop_url).netloc:
+            return False
+        # Decoded and normalized, so that "%64one" or "a/../done" are recognized too.
+        path = posixpath.normpath(unquote(parts.path))
+        return path.lstrip("/").split("/")[0] == "done"
+
+    def _close_popups(self):
+        for popup in self.popups:
+            popup.close()
 
     def _open_shop_session(self):
         # The shop answers with an error until the session home has been visited.

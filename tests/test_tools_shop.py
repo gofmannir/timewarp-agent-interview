@@ -296,3 +296,42 @@ def test_buy_button_that_cannot_be_pressed(page, monkeypatch):
 def test_every_failure_says_nothing_was_ordered(tools, arguments):
     text = tools.run("place_order", arguments)
     assert text.startswith("ERROR:") and "nothing was ordered" in text.lower()
+
+
+DONE_URL = SHOP + "/done/abc/B07BBQDRDR/%7B%7D"
+REFUSED = "ERROR: to buy, use place_order"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        DONE_URL,
+        DONE_URL.replace("/done/", "//done/"),
+        DONE_URL.replace("/done/", "/%64one/"),
+        DONE_URL.replace("/done/", "/abc/../done/"),
+    ],
+    ids=["plain", "double slash", "encoded letter", "dot segments"],
+)
+def test_open_page_refuses_done_urls(tools, url):
+    urls = watch_requests(tools)
+    assert tools.run("open_page", {"url": url}) == REFUSED
+    assert orders_in(urls) == []
+
+
+def test_page_exists_refuses_done_urls(tools, monkeypatch):
+    urls = []
+    # page.request is not seen by page events, so its calls are recorded here and not sent.
+    monkeypatch.setattr(tools.page.request, "get", lambda url, **options: urls.append(url))
+    assert tools.run("page_exists", {"url": DONE_URL}) == REFUSED
+    assert orders_in(urls) == []
+
+
+@pytest.mark.parametrize("target", ["_self", "_blank"], ids=["link", "popup"])
+def test_link_to_done_url_is_refused(tools, target):
+    finished = []
+    tools.page.context.on("requestfinished", lambda request: finished.append(request.url))
+    tools.page.set_content(f'<a href="{DONE_URL}" target="{target}">go</a>')
+    tools.find_in_page("go")
+    assert tools.run("click", {"number": 1}) == REFUSED
+    assert orders_in(finished) == []
+    assert len(tools.page.context.pages) == 1
