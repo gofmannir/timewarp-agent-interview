@@ -17,6 +17,8 @@ from twkit import Sites, load
 RUNS_DIR = Path(__file__).resolve().parent.parent / "runs"
 UI_VERSION = 1
 ANSWER_PREVIEW = 80
+# With any of these set, the benchmark could call a paid judge model.
+JUDGE_VARIABLES = ("OPENAI_API_KEY", "TW_JUDGE", "TW_JUDGE_MODEL", "TW_JUDGE_BASE_URL")
 
 
 def main(argv=None):
@@ -29,7 +31,11 @@ def main(argv=None):
 
     result = run_in_browser(client, task, args.run, log)
     add_task_fields(result, task)
-    write_result(result, RUNS_DIR / args.run / f"{task.id}.json")
+    path = RUNS_DIR / args.run / f"{task.id}.json"
+    # Saved before grading too: a kill during scoring must not lose a paid result.
+    write_result(result, path)
+    result["passed"], result["checks"] = grade(task, result["answer"])
+    write_result(result, path)
     print_summary(result)
 
 
@@ -95,7 +101,8 @@ def add_task_fields(result, task):
     result["split"] = task.split
     result["ui_version"] = UI_VERSION
     result["status"] = "error" if result["error"] else "completed"
-    result["passed"], result["checks"] = grade(task, result["answer"])
+    result["passed"] = None
+    result["checks"] = [{"reason": "not graded yet"}]
 
 
 def grade(task, answer):
@@ -103,8 +110,9 @@ def grade(task, answer):
         return None, []
     if not answer:
         return False, [{"reason": "empty answer"}]
-    # Without a key the judge-graded tasks stay ungraded and cost nothing.
-    os.environ.pop("OPENAI_API_KEY", None)
+    # Without a judge the judge-graded tasks stay ungraded and cost nothing.
+    for name in JUDGE_VARIABLES:
+        os.environ.pop(name, None)
     try:
         score = task.score(answer)
     except Exception as error:

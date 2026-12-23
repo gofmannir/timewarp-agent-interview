@@ -1,8 +1,11 @@
 import copy
 import json
+import os
 import time
 from types import SimpleNamespace
 
+import anthropic
+import httpx
 import pytest
 
 from agent import config, loop, run_task
@@ -259,6 +262,102 @@ def test_api_error_keeps_the_partial_data(tmp_path):
     assert result["cost"] > 0.001
 
 
+def cut_off(*blocks):
+    return reply(*blocks, stop_reason="max_tokens")
+
+
+@pytest.mark.parametrize(
+    "block", [text_block("The answ"), SimpleNamespace(type="thinking", thinking="hm")]
+)
+def test_cut_off_reply_is_replaced_by_the_final_answer(tmp_path, block):
+    client = FakeClient([cut_off(block), finish()])
+    result = run(tmp_path, client)
+    assert result["answer"] == "42"
+    assert result["error"] is None
+    assert result["limit_reached"] == "tokens"
+    assert client.requests[1]["messages"] == client.requests[0]["messages"]
+    assert client.requests[1]["tool_choice"] == {"type": "tool", "name": "finish"}
+
+
+def test_cut_off_final_reply_is_an_error(tmp_path):
+    client = FakeClient([search(input_tokens=53_000), cut_off(text_block("The answ"))])
+    result = run(tmp_path, client)
+    assert result["answer"] == ""
+    assert "cut off" in result["error"]
+
+
+REQUEST = httpx.Request("POST", "http://localhost")
+
+
+def timeout():
+    return anthropic.APITimeoutError(request=REQUEST)
+
+
+def rejected(status):
+    response = httpx.Response(status, request=REQUEST)
+    return anthropic.APIStatusError("rejected", response=response, body=None)
+
+
+@pytest.mark.parametrize("spent, requests", [(0.040, 4), (0.0438, 3)])
+def test_failed_normal_calls_leave_money_for_the_answer(tmp_path, spent, requests):
+    failures = [timeout()] * (requests - 2)
+    client = FakeClient([search(cost=spent), *failures, finish()])
+    result = run(tmp_path, client)
+    assert result["answer"] == "42"
+    assert result["error"] is None
+    assert len(client.requests) == requests
+    assert result["cost"] <= config.TASK_MAX_COST
+    assert_forced_finish(client)
+
+
+def test_slow_call_and_slow_tool_leave_time_for_the_answer(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    class SlowClient(FakeClient):
+        def create(self, **request):
+            if not self.requests:
+                clock[0] = 1235.0
+            return super().create(**request)
+
+    def slow_tool():
+        clock[0] = 1239.0
+
+    client = SlowClient([search(), finish()])
+    result = run(tmp_path, client, FakeTools(on_run=slow_tool))
+    assert result["answer"] == "42"
+    assert result["limit_reached"] == "time"
+    assert result["error"] is None
+    assert_forced_finish(client)
+
+
+@pytest.mark.parametrize("status", [400, 401, 403])
+def test_rejected_request_is_not_sent_again(tmp_path, status):
+    client = FakeClient([rejected(status), finish()])
+    result = run(tmp_path, client)
+    assert len(client.requests) == 1
+    assert "rejected" in result["error"]
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("first"), rejected(500)])
+def test_final_call_after_an_api_failure(tmp_path, failure):
+    failures = [failure] if isinstance(failure, RuntimeError) else [failure, failure]
+    client = FakeClient([*failures, finish()])
+    result = run(tmp_path, client)
+    assert result["answer"] == "42"
+    assert result["limit_reached"] is None
+    assert result["error"] is None
+
+
+@pytest.mark.parametrize("second", [RuntimeError("second"), reply(tool_block("finish", {}))])
+def test_both_calls_failing_keeps_the_first_error(tmp_path, second):
+    client = FakeClient([RuntimeError("first"), second])
+    result = run(tmp_path, client)
+    assert result["answer"] == ""
+    assert "first" in result["error"]
+    assert len(client.requests) == 2
+
+
 class FakeTask:
     intent = "What is it?"
     start_urls = ("http://localhost:8101",)
@@ -406,3 +505,26 @@ def test_budget_refusal(tmp_path, fake_world):
 def test_sites_not_running_at_version_1(tmp_path, fake_world):
     fake_world.version = None
     assert_refused(tmp_path, fake_world)
+
+
+def test_result_is_saved_before_grading(tmp_path, fake_world):
+    seen = []
+
+    def score(answer):
+        seen.append(saved_result(tmp_path))
+        return SimpleNamespace(passed=True, checks=())
+
+    fake_world.task.score = score
+    run_task.main(ARGUMENTS)
+    assert seen[0]["answer"] == "42"
+    assert seen[0]["passed"] is None
+    assert seen[0]["checks"] == [{"reason": "not graded yet"}]
+    assert saved_result(tmp_path)["passed"] is True
+
+
+def test_no_judge_model_can_be_called(tmp_path, fake_world, monkeypatch):
+    names = ["OPENAI_API_KEY", "TW_JUDGE", "TW_JUDGE_MODEL", "TW_JUDGE_BASE_URL"]
+    for name in names:
+        monkeypatch.setenv(name, "x")
+    run_task.main(ARGUMENTS)
+    assert [name for name in names if name in os.environ] == []

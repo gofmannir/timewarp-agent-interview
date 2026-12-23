@@ -3,12 +3,16 @@
 import json
 import time
 
+import anthropic
+
 from agent import config
-from agent.llm import call_model, worst_case_cost
+from agent.llm import BudgetError, call_model, is_retryable, worst_case_cost
 from agent.tools import TOOL_SCHEMAS
 
-# Seconds from the start: the deadline is before the forced kill at TASK_HARD_SECONDS.
-DEADLINE_SECONDS = 330
+# Seconds from the start. A normal call ends earlier, so the final call still has time.
+NORMAL_DEADLINE_SECONDS = 270
+# Before the forced kill at TASK_HARD_SECONDS.
+FINAL_DEADLINE_SECONDS = 330
 # Room kept for the next answer and for one tool result, so the final call still fits.
 RESULT_TOKENS = 4_000
 CHARS_PER_TOKEN = 3
@@ -105,18 +109,33 @@ def run_loop(state):
         if limit:
             ask_final_answer(state, limit)
             return
-        choice = {"type": "auto", "disable_parallel_tool_use": True}
-        response = send(state, choice)
+        try:
+            response = send_normal_call(state)
+        except BudgetError as error:
+            # Money and tokens are what find_limit checks, anything else is the deadline.
+            answer_after_failure(state, find_limit(state) or "time", error)
+            return
+        except (anthropic.APIError, RuntimeError) as error:
+            if is_rejected_request(error):
+                raise
+            answer_after_failure(state, None, error)
+            return
+        if is_cut_off(response):
+            replace_cut_off_reply(state)
+            return
         handle_response(state, response)
+
+
+def final_call_tokens(state):
+    return state.next_input_tokens + config.MAX_OUTPUT_TOKENS + RESULT_TOKENS
 
 
 def find_limit(state):
     # One call is kept for the final answer.
     if state.result["model_calls"] >= config.TASK_MAX_CALLS - 1:
         return "calls"
-    tokens = state.next_input_tokens
-    final_tokens = tokens + config.MAX_OUTPUT_TOKENS + RESULT_TOKENS
-    money_needed = worst_case_cost(tokens) + worst_case_cost(final_tokens)
+    final_tokens = final_call_tokens(state)
+    money_needed = worst_case_cost(state.next_input_tokens) + worst_case_cost(final_tokens)
     if money_needed > config.TASK_MAX_COST - state.spent():
         return "cost"
     if final_tokens > config.MAX_INPUT_TOKENS:
@@ -126,7 +145,17 @@ def find_limit(state):
     return None
 
 
-def send(state, tool_choice):
+def send_normal_call(state):
+    reserved = worst_case_cost(final_call_tokens(state))
+    return send(
+        state,
+        {"type": "auto", "disable_parallel_tool_use": True},
+        money_left=config.TASK_MAX_COST - state.spent() - reserved,
+        deadline=state.start + NORMAL_DEADLINE_SECONDS,
+    )
+
+
+def send(state, tool_choice, money_left, deadline):
     response, _ = call_model(
         state.client,
         state.log,
@@ -137,14 +166,40 @@ def send(state, tool_choice):
         state.messages,
         tool_choice,
         input_tokens=state.next_input_tokens,
-        money_left=config.TASK_MAX_COST - state.spent(),
-        deadline=state.start + DEADLINE_SECONDS,
+        money_left=money_left,
+        deadline=deadline,
     )
     state.result["model_calls"] += 1
     count_tokens(state, response.usage)
     # Unchanged, thinking blocks included: an edited history is rejected or loses the cache.
     state.messages.append({"role": "assistant", "content": response.content})
     return response
+
+
+def is_rejected_request(error):
+    # A request refused as wrong (400, 401, 403) would be refused again.
+    return isinstance(error, anthropic.APIStatusError) and not is_retryable(error)
+
+
+def is_cut_off(response):
+    has_tool_call = any(block.type == "tool_use" for block in response.content)
+    return response.stop_reason == "max_tokens" and not has_tool_call
+
+
+def replace_cut_off_reply(state):
+    # Half an answer is not an answer. The reply was never sent back, so it can be removed.
+    state.messages.pop()
+    state.result["limit_reached"] = "tokens"
+    send_final_call(state)
+
+
+def answer_after_failure(state, limit, first_error):
+    try:
+        ask_final_answer(state, limit)
+    except Exception:
+        raise first_error
+    if not state.result["answer"]:
+        raise first_error
 
 
 def count_tokens(state, usage):
@@ -241,7 +296,19 @@ def ask_final_answer(state, limit):
     state.messages[-1]["content"].append({"type": "text", "text": LIMIT_TEXT})
     state.next_input_tokens += len(LIMIT_TEXT) // CHARS_PER_TOKEN + 1
 
-    response = send(state, {"type": "tool", "name": "finish"})
+    send_final_call(state)
+
+
+def send_final_call(state):
+    response = send(
+        state,
+        {"type": "tool", "name": "finish"},
+        money_left=config.TASK_MAX_COST - state.spent(),
+        deadline=state.start + FINAL_DEADLINE_SECONDS,
+    )
+    if is_cut_off(response):
+        state.result["error"] = "the final answer was cut off"
+        return
     handle_response(state, response)
     if not state.result["answer"] and not state.result["error"]:
         state.result["error"] = "the final call gave no answer"
