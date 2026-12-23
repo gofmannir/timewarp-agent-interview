@@ -1,0 +1,426 @@
+"""The browser tools the model uses to read and search the Wiki, News and Shop sites."""
+
+import base64
+import math
+import re
+from urllib.parse import quote, urlsplit
+
+from twkit import Sites
+
+PART_SIZE = 8000
+TIMEOUT_MS = 10_000
+POPUP_WAIT_MS = 300
+SHOP_CAP = 50
+WIKI_CAP = 20
+MAX_SENTENCES = 10
+MAX_SENTENCE_LENGTH = 300
+MAX_TITLE_LENGTH = 100
+
+TINY_GIF = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+
+DATE_PATTERN = r"\d{4}-\d{2}-\d{2}"
+PRICE_PATTERN = r"\$\d[\d,.]*(?: to \$\d[\d,.]*)?"
+
+# Returns the visible text of the page and tags every clickable element with a number.
+NUMBER_ELEMENTS_JS = r"""() => {
+  document.querySelectorAll('[data-agent-id]').forEach(el => el.removeAttribute('data-agent-id'));
+  let count = 0;
+  let text = '';
+
+  function addNumber(el, label) {
+    count += 1;
+    el.setAttribute('data-agent-id', count);
+    text += ' ' + label.replace(/\s+/g, ' ').trim() + ' [' + count + ']';
+  }
+
+  function visit(node) {
+    if (node.nodeType === Node.TEXT_NODE) text += node.textContent.replace(/\s+/g, ' ');
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const tag = node.tagName;
+    const style = getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden') return;
+    if (['SCRIPT', 'STYLE', 'NOSCRIPT'].includes(tag)) return;
+    if (tag === 'BR') text += '\n';
+
+    if (tag === 'BUTTON' || (tag === 'A' && node.hasAttribute('href'))) {
+      const image = node.querySelector('img[alt]');
+      const label = node.innerText.trim() || node.getAttribute('aria-label') || (image && image.alt);
+      if (label) addNumber(node, label);
+      return;
+    }
+    if (tag === 'INPUT' && node.type === 'hidden') return;
+    if (tag === 'INPUT' && (node.type === 'submit' || node.type === 'button')) {
+      addNumber(node, node.value || node.type);
+      return;
+    }
+    if (tag === 'INPUT' && (node.type === 'radio' || node.type === 'checkbox')) {
+      addNumber(node, node.type + ' ' + node.name + '=' + node.value + (node.checked ? ' (checked)' : ''));
+      return;
+    }
+    if (tag === 'INPUT' || tag === 'TEXTAREA') {
+      addNumber(node, 'field ' + node.name + ' "' + node.value + '"');
+      return;
+    }
+    if (tag === 'SELECT') {
+      const options = Array.from(node.options, option => option.text).join(' | ');
+      addNumber(node, 'select ' + node.name + ' (' + options + ')');
+      return;
+    }
+
+    const isCell = style.display === 'table-cell';
+    const isBlock = !isCell && !style.display.startsWith('inline');
+    if (isBlock) text += '\n';
+    node.childNodes.forEach(visit);
+    if (isBlock) text += '\n';
+    if (isCell) text += ' ';
+  }
+
+  visit(document.body);
+  return text;
+}"""
+
+# For each result link, climbs to the box that also holds its date or price,
+# without ever reaching a box that contains another result.
+READ_RESULTS_JS = """([selector, pattern]) =>
+  Array.from(document.querySelectorAll(selector), link => {
+    const onlyThisResult = box =>
+      Array.from(box.querySelectorAll(selector)).every(other => other.href === link.href);
+    let box = link;
+    while (!new RegExp(pattern).test(box.innerText)
+        && box.parentElement && onlyThisResult(box.parentElement)) {
+      box = box.parentElement;
+    }
+    return {url: link.href, title: link.innerText.trim(), context: box.innerText};
+  })
+"""
+
+
+def _text_schema(description):
+    return {"type": "string", "description": description}
+
+
+def _number_schema(description):
+    return {"type": "integer", "description": description}
+
+
+def _tool_schema(name, description, properties, required):
+    return {
+        "name": name,
+        "description": description,
+        "input_schema": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+        },
+    }
+
+
+TOOL_SCHEMAS = [
+    _tool_schema(
+        "open_page",
+        "Open a URL of the Wiki, News or Shop site and read its text. Links, buttons and "
+        "fields are followed by a number like [6] that click accepts. Long pages are split "
+        "into parts.",
+        {
+            "url": _text_schema("Full URL"),
+            "part": _number_schema("Part to read, from 1"),
+        },
+        ["url"],
+    ),
+    _tool_schema(
+        "search",
+        "Search one site. Returns numbered results with their URLs, the total and the number "
+        "of pages. These result numbers are positions, not numbers for click. The wiki search "
+        "only matches titles; news results have a date; shop results have a price. News and "
+        "shop searches also leave the results page open.",
+        {
+            "site": {"type": "string", "enum": ["wiki", "news", "shop"]},
+            "query": _text_schema("Words to search for"),
+            "page": _number_schema("Result page, from 1"),
+        },
+        ["site", "query"],
+    ),
+    _tool_schema(
+        "find_in_page",
+        "Find a word or phrase in the whole current page (all parts). Counts whole-word "
+        "matches separately from matches inside other words and shows some sentences.",
+        {"text": _text_schema("Word or phrase, case is ignored")},
+        ["text"],
+    ),
+    _tool_schema(
+        "page_exists",
+        "Check whether a URL exists without leaving the current page.",
+        {"url": _text_schema("Full URL")},
+        ["url"],
+    ),
+    _tool_schema(
+        "click",
+        "Click the element with this number on the current page, then read the resulting page.",
+        {"number": _number_schema("Number shown in square brackets")},
+        ["number"],
+    ),
+]
+
+
+class BrowserTools:
+    def __init__(self, page, shop_session: str):
+        # The shop treats ids containing "fixed" in a special way.
+        if "fixed" in shop_session:
+            raise ValueError("the shop session name must not contain 'fixed'")
+        self.page = page
+        self.shop_session = shop_session
+        self.shop_is_open = False
+
+        urls = Sites().urls
+        self.wiki_url = urls["wiki"]
+        self.news_url = urls["news"]
+        self.shop_url = urls["shop"].removesuffix("/abc")
+        self.allowed_hosts = {urlsplit(url).netloc for url in urls.values()}
+
+        self.popups = []
+        page.on("popup", self._remember_popup)
+        page.set_default_timeout(TIMEOUT_MS)
+        # Routing the context, not only the page, also covers popups.
+        page.context.route("**/*", self._filter_request)
+
+    def open_page(self, url: str, part: int = 1) -> str:
+        self.page.goto(self._prepare_url(url))
+        return self._read_part(int(part))
+
+    def click(self, number: int) -> str:
+        element = self.page.locator(f'[data-agent-id="{int(number)}"]')
+        if element.count() == 0:
+            return f"ERROR: there is no element [{number}] on this page, read it again with open_page"
+
+        self.popups.clear()
+        element.click()
+        # A new tab is reported slightly after the click returns.
+        self.page.wait_for_timeout(POPUP_WAIT_MS)
+
+        if self.popups:
+            popup = self.popups[0]
+            popup.wait_for_load_state()
+            url = popup.url
+            popup.close()
+            self.page.goto(self._prepare_url(url))
+        self.page.wait_for_load_state()
+        return self._read_part(1)
+
+    def find_in_page(self, text: str) -> str:
+        wanted = " ".join(text.split())
+        if not wanted:
+            return "ERROR: the text to find is empty"
+
+        page_text = re.sub(r" \[\d+\]", "", self._page_text())
+        pattern = re.escape(wanted)
+        total = len(re.findall(pattern, page_text, re.IGNORECASE))
+        whole = len(re.findall(rf"(?<!\w){pattern}(?!\w)", page_text, re.IGNORECASE))
+        lines = [
+            f'"{wanted}" - whole word: {whole}, inside other words: {total - whole}'
+        ]
+
+        for sentence in re.split(r"(?<=[.!?]) |\n", page_text):
+            match = re.search(pattern, sentence, re.IGNORECASE)
+            if match and len(lines) <= MAX_SENTENCES:
+                start = max(0, match.start() - MAX_SENTENCE_LENGTH // 2)
+                lines.append(
+                    "- " + sentence[start : start + MAX_SENTENCE_LENGTH].strip()
+                )
+        return "\n".join(lines)
+
+    def page_exists(self, url: str) -> str:
+        url = self._prepare_url(url)
+        status = self.page.request.get(url, timeout=TIMEOUT_MS).status
+        if status == 404:
+            return f"NOT FOUND (404): {url}"
+        if status >= 400:
+            return f"ERROR: the site answered {status} for {url}"
+        return f"EXISTS: {url}"
+
+    def search(self, site: str, query: str, page: int = 1) -> str:
+        page = int(page)
+        if page < 1:
+            return "ERROR: page starts from 1"
+        if site == "wiki":
+            return self._search_wiki(query, page)
+        if site == "news":
+            return self._search_news(query, page)
+        if site == "shop":
+            return self._search_shop(query, page)
+        return 'ERROR: site must be "wiki", "news" or "shop"'
+
+    def run(self, name: str, arguments: dict) -> str:
+        tools = {
+            "open_page": self.open_page,
+            "search": self.search,
+            "find_in_page": self.find_in_page,
+            "page_exists": self.page_exists,
+            "click": self.click,
+        }
+        if name not in tools:
+            return f"ERROR: unknown tool {name}"
+        try:
+            return tools[name](**arguments)
+        except Exception as error:
+            # Playwright errors carry a long call log that would only waste tokens.
+            return f"ERROR: {str(error).splitlines()[0]}"
+
+    def _remember_popup(self, popup):
+        self.popups.append(popup)
+
+    def _filter_request(self, route):
+        request = route.request
+        is_local = urlsplit(request.url).netloc in self.allowed_hosts
+        if not is_local or request.resource_type in ("media", "font"):
+            route.abort()
+        elif request.resource_type == "image":
+            # An aborted image makes the shop retry it forever and the page never loads.
+            route.fulfill(content_type="image/gif", body=TINY_GIF)
+        else:
+            route.fallback()
+
+    def _prepare_url(self, url):
+        # page.request skips the route filter, so the host is checked here too.
+        if urlsplit(url).netloc not in self.allowed_hosts:
+            raise ValueError("only URLs of the Wiki, News and Shop sites are allowed")
+        if not url.startswith(self.shop_url):
+            return url
+        self._open_shop_session()
+        return re.sub(r"/abc(?=[/?#]|$)", f"/{self.shop_session}", url)
+
+    def _open_shop_session(self):
+        # The shop answers with an error until the session home has been visited.
+        if not self.shop_is_open:
+            self.page.request.get(
+                f"{self.shop_url}/{self.shop_session}", timeout=TIMEOUT_MS
+            )
+            self.shop_is_open = True
+
+    def _page_text(self):
+        raw_text = self.page.evaluate(NUMBER_ELEMENTS_JS)
+        lines = [" ".join(line.split()) for line in raw_text.splitlines()]
+        return "\n".join(line for line in lines if line)
+
+    def _read_part(self, part):
+        text = self._page_text()
+        parts = max(1, math.ceil(len(text) / PART_SIZE))
+        if not 1 <= part <= parts:
+            return f"ERROR: this page has {parts} parts"
+        header = (
+            f"Title: {self.page.title()}\nURL: {self.page.url}\nPart {part} of {parts}"
+        )
+        return header + "\n\n" + text[(part - 1) * PART_SIZE : part * PART_SIZE]
+
+    def _search_wiki(self, query, page):
+        if page > 1:
+            return "ERROR: the wiki search has only one page"
+
+        response = self.page.request.get(
+            f"{self.wiki_url}/search?q={quote(query, safe='')}", timeout=TIMEOUT_MS
+        )
+        titles = [result["title"] for result in response.json()]
+        lines = []
+
+        if self.page_exists(f"{self.wiki_url}/wiki/{quote(query)}").startswith(
+            "EXISTS"
+        ):
+            exact = query
+            for title in titles:
+                if title.lower() == query.lower():
+                    exact = title
+            titles = [title for title in titles if title.lower() != query.lower()]
+            lines.append(
+                f"1. {exact} (exact title) - {self.wiki_url}/wiki/{quote(exact)}"
+            )
+
+        for title in titles:
+            lines.append(
+                f"{len(lines) + 1}. {title} - {self.wiki_url}/wiki/{quote(title)}"
+            )
+
+        summary = (
+            f'Wiki search "{query}": {len(lines)} results. Only titles containing the text '
+            f"are matched, at most {WIKI_CAP} plus the exact title."
+        )
+        return "\n".join([summary] + lines)
+
+    def _search_news(self, query, page):
+        def page_url(number):
+            return f"{self.news_url}/search?q={quote(query, safe='')}&page={number}"
+
+        def describe(result):
+            date = re.search(DATE_PATTERN, result["context"])
+            date_text = f" ({date.group()})" if date else ""
+            return f"{result['title']}{date_text} - {result['url']}"
+
+        selector = 'a[href^="/news/"]'
+        return self._search_pages(
+            "News", query, page, page_url, selector, DATE_PATTERN, describe
+        )
+
+    def _search_shop(self, query, page):
+        # Same word list the shop builds from its own search form.
+        words = query.replace("/", " ").lower().split(" ")
+
+        def page_url(number):
+            self._open_shop_session()
+            keywords = quote(str(words), safe="")
+            return f"{self.shop_url}/search_results/{self.shop_session}/{keywords}/{number}"
+
+        def describe(result):
+            title = result["title"]
+            price = re.search(PRICE_PATTERN, result["context"].replace(title, ""))
+            price_text = price.group() if price else "price unknown"
+            return f"{title[:MAX_TITLE_LENGTH]} - {price_text} - {result['url']}"
+
+        selector = 'a[href*="/item_page/"]'
+        return self._search_pages(
+            "Shop", query, page, page_url, selector, PRICE_PATTERN, describe
+        )
+
+    def _search_pages(
+        self, site_name, query, page, page_url, selector, pattern, describe
+    ):
+        # Page 1 is always read first: it tells the page size, which changes between
+        # UI versions, and the news site silently shows its last page for larger numbers.
+        self.page.goto(page_url(1))
+        count = re.search(r"([\d,]+) results?", self.page.inner_text("body"))
+        if not count:
+            return "ERROR: cannot read the number of results"
+        total = int(count.group(1).replace(",", ""))
+        if total == 0:
+            return f'{site_name} search "{query}": 0 results'
+
+        results = self._read_results(selector, pattern)
+        page_size = len(results)
+        if page_size == 0:
+            return "ERROR: cannot read the results"
+        pages = math.ceil(total / page_size)
+        if page > pages:
+            return f"ERROR: there are only {pages} pages of results"
+        if page > 1:
+            self.page.goto(page_url(page))
+            results = self._read_results(selector, pattern)
+
+        lines = [
+            f'{site_name} search "{query}": {total} results, page {page} of {pages}'
+        ]
+        for position, result in enumerate(results, start=(page - 1) * page_size + 1):
+            lines.append(f"{position}. {describe(result)}")
+        if site_name == "Shop" and total >= SHOP_CAP:
+            lines.append(
+                f"WARNING: the shop returns at most {SHOP_CAP} products, "
+                "the real total may be higher"
+            )
+        return "\n".join(lines)
+
+    def _read_results(self, selector, pattern):
+        links = self.page.evaluate(READ_RESULTS_JS, [selector, pattern])
+        # A product is linked more than once (image and title): keep the link with a title.
+        results = {}
+        for link in links:
+            product = re.search(r"/item_page/[^/]+/([^/]+)", link["url"])
+            key = product.group(1) if product else link["url"]
+            if link["title"]:
+                results.setdefault(key, link)
+        return list(results.values())
