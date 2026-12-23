@@ -98,8 +98,8 @@ The SDK's own retries are off; the agent retries once, after 5 seconds.
 - Checked on UI version 1 only.
 - Wiki titles with a slash (AC/DC) give 404 because of the site's route.
 - The forced final call (`tool_choice` on `finish`) is accepted by Claude Haiku 5.5; newer Sonnet and Opus
-  models reject it, so changing `MODEL` needs a change there. No saved run reached a limit, so this call has
-  not been exercised against the live model during a task.
+  models reject it, so changing `MODEL` needs a change there. In the full runs it was used once, in task 108
+  of the first run after two failed connections, and it worked. No run reached a money, token or call limit.
 - `CALL_TIMEOUT_SECONDS` (45) is a per-read timeout. The hard limit is the 360 second kill.
 - One attempt per held-out task, across run names, holds only for `run_eval` (markers in
   `runs/heldout_started`). `run_task` started by hand neither reads nor writes the marker, does not take
