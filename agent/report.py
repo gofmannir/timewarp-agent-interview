@@ -2,8 +2,10 @@ import argparse
 
 import twkit
 from agent import run_eval
+from agent.llm import SpendLog
 
 TOTAL_FIELDS = ["tool_calls", "seconds", "input_tokens", "output_tokens", "cached_tokens", "cost"]
+STATUSES = ["completed", "error", "killed", "crashed", "no result"]
 TEXT_WIDTH = 80
 
 
@@ -41,6 +43,9 @@ def summarize(results):
     for field in TOTAL_FIELDS:
         totals[field] = sum(result[field] for result in finished)
         averages[field] = totals[field] / max(1, len(finished))
+    statuses = {status: 0 for status in STATUSES}
+    for result in results:
+        statuses[result["status"]] = statuses.get(result["status"], 0) + 1
     most_expensive = None
     if finished:
         most_expensive = max(finished, key=lambda result: result["cost"])["task_id"]
@@ -49,7 +54,7 @@ def summarize(results):
         "passed": passed,
         "accuracy": passed / max(1, len(results)),
         "ungraded": len(ungraded),
-        "no_result": len(results) - len(finished),
+        "statuses": statuses,
         "totals": totals,
         "averages": averages,
         "most_expensive": most_expensive,
@@ -77,13 +82,26 @@ def failed_rows(results):
     return rows
 
 
-def to_markdown(summary, results):
-    lines = [
-        "# Run report",
-        "",
+def headline(summary):
+    if summary["heldout"]:
+        completed = summary["statuses"]["completed"]
+        return [f"- Completed: {completed}/{summary['requested']}, not graded here"]
+    return [
         f"- Passed: {summary['passed']}/{summary['requested']} ({summary['accuracy']:.0%})",
         f"- Could not be graded: {summary['ungraded']}",
-        f"- Without a result: {summary['no_result']}",
+    ]
+
+
+def to_markdown(summary, results):
+    counts = ", ".join(f"{status} {count}" for status, count in summary["statuses"].items())
+    lines = ["# Run report", ""]
+    lines += headline(summary)
+    lines.append(f"- Tasks by status: {counts}")
+    if "spent" in summary:
+        lines.append(f"- Spent in total, all attempts: ${summary['spent']:.4f}")
+    lines += [
+        "",
+        "The table covers the latest attempt of each task.",
         "",
         "| measure | total | average |",
         "|---|---|---|",
@@ -113,7 +131,10 @@ def main(argv=None):
     results = load_results(arguments.run)
     if not results:
         parser.error(f"no tasks found for run '{arguments.run}'")
-    text = to_markdown(summarize(results), results)
+    summary = summarize(results)
+    log = SpendLog(run_eval.RUNS_DIR / "spend.jsonl")
+    summary["spent"] = log.total(arguments.run)
+    text = to_markdown(summary, results)
     (run_eval.RUNS_DIR / arguments.run / "report.md").write_text(text)
     print(text)
 

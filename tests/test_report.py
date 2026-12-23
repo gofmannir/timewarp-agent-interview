@@ -3,6 +3,7 @@ import json
 import pytest
 
 from agent import report, run_eval
+from agent.llm import SpendLog
 
 
 def make_result(task_id, **changes):
@@ -26,7 +27,10 @@ def test_summary_counts_ungradable_apart():
     assert summary["passed"] == 1
     assert summary["accuracy"] == pytest.approx(0.2)
     assert summary["ungraded"] == 1
-    assert summary["no_result"] == 1
+    assert summary["statuses"] == {"completed": 3, "error": 0, "killed": 1,
+                                   "crashed": 0, "no result": 1}
+    text = report.to_markdown(summary, results)
+    assert "completed 3, error 0, killed 1, crashed 0, no result 1" in text
     assert summary["totals"]["cost"] == pytest.approx(0.10)
     assert summary["averages"]["cost"] == pytest.approx(0.025)
     assert summary["most_expensive"] == 166
@@ -52,7 +56,9 @@ def test_heldout_report_has_only_totals():
                            answer="SECRET ANSWER", error="SECRET ERROR")]
     text = report.to_markdown(report.summarize(results), results)
     assert "SECRET" not in text
-    assert "0/1" in text
+    assert "Completed: 1/1, not graded here" in text
+    assert "%" not in text
+    assert "Passed" not in text
 
 
 def test_report_command_reads_the_run(tmp_path, monkeypatch, capsys):
@@ -63,9 +69,15 @@ def test_report_command_reads_the_run(tmp_path, monkeypatch, capsys):
     (run_dir / "78.json").write_text(json.dumps(make_result(78)))
     (run_dir / "78.1.json").write_text(json.dumps(make_result(78, passed=False)))
     (run_dir / "108.json").write_text('{"status": ')
+    log = SpendLog(tmp_path / "spend.jsonl")
+    log.add("r", 78, 0.04, "ok")
+    log.add("r", 78, 0.03, "ok")
+    log.add("other", 78, 0.50, "ok")
     report.main(["--run", "r"])
     text = (run_dir / "report.md").read_text()
     assert text in capsys.readouterr().out
     assert "1/3" in text
     assert "| 108 |" in text
     assert "| 163 |" in text
+    assert "Spent in total, all attempts: $0.0700" in text
+    assert "latest attempt" in text
