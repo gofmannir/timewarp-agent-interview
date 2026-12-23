@@ -10,6 +10,7 @@ from dotenv import dotenv_values
 from agent import config
 
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+RATE_LIMIT_WAIT_SECONDS = 5
 
 
 class BudgetError(Exception):
@@ -20,6 +21,8 @@ def make_client():
     key = os.environ.get("OPENROUTER_API_KEY")
     if not key:
         key = dotenv_values(ENV_PATH).get("OPENROUTER_API_KEY")
+    # A trailing newline would make the HTTP library print the key in its error.
+    key = (key or "").strip()
     if not key:
         raise RuntimeError("OPENROUTER_API_KEY is missing: add it to the .env file")
     # max_retries=0: hidden SDK retries would spend money that is never logged.
@@ -40,8 +43,9 @@ def usage_cost(usage):
     if usage is None:
         return worst_case_cost(config.MAX_INPUT_TOKENS)
     fields = usage.to_dict()
-    if is_valid_cost(fields.get("cost")):
-        return fields["cost"]
+    cost = fields.get("cost")
+    if is_valid_cost(cost) and cost > 0:
+        return cost
     input_tokens = fields.get("input_tokens")
     output_tokens = fields.get("output_tokens")
     if input_tokens is None or output_tokens is None:
@@ -63,14 +67,6 @@ def worst_case_cost(input_tokens):
         + config.MAX_OUTPUT_TOKENS * config.PRICE_OUTPUT
     )
     return total / 1_000_000
-
-
-def ends_with_newline(file):
-    file.seek(0, os.SEEK_END)
-    if file.tell() == 0:
-        return True
-    file.seek(-1, os.SEEK_END)
-    return file.read(1) == b"\n"
 
 
 def read_record(line):
@@ -95,13 +91,11 @@ class SpendLog:
             "cost": cost,
             "note": note,
         }
-        line = json.dumps(record) + "\n"
+        # The leading newline keeps a half line left by a crash on its own.
+        line = "\n" + json.dumps(record) + "\n"
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.path, "a+b") as file:
-            # A crash can leave half a line; do not glue the new record to it.
-            if not ends_with_newline(file):
-                line = "\n" + line
-            file.write(line.encode())
+        with open(self.path, "a") as file:
+            file.write(line)
             file.flush()
             os.fsync(file.fileno())
 
@@ -135,17 +129,25 @@ def find_blocking_limit(input_tokens, money_left, deadline):
     return None
 
 
+def may_be_billed(error):
+    if isinstance(error, anthropic.APIStatusError):
+        # On 408 and 5xx the gateway may give up while the model keeps working.
+        return error.status_code == 408 or error.status_code >= 500
+    # No status code (timeout, bad reply, Ctrl+C): the cost is unknown.
+    return True
+
+
 def send_once(client, log, run, task_id, request, input_tokens):
     try:
         response = client.messages.create(**request)
+        # OpenRouter can answer 200 with an error body instead of a reply.
+        if response.content is None:
+            raise RuntimeError("the model reply has no content")
         cost = usage_cost(response.usage)
-    except anthropic.APIStatusError:
-        # Rejected with a status code: not billed.
-        raise
     except BaseException as error:
-        # Anything else, even Ctrl+C, may have been billed with an unknown cost.
-        note = "worst case: " + type(error).__name__
-        log.add(run, task_id, worst_case_cost(input_tokens), note)
+        if may_be_billed(error):
+            note = "worst case: " + type(error).__name__
+            log.add(run, task_id, worst_case_cost(input_tokens), note)
         raise
     log.add(run, task_id, cost, "ok")
     return response, cost
@@ -154,7 +156,9 @@ def send_once(client, log, run, task_id, request, input_tokens):
 def is_retryable(error):
     if isinstance(error, (anthropic.RateLimitError, anthropic.APIConnectionError)):
         return True
-    return isinstance(error, anthropic.APIStatusError) and error.status_code >= 500
+    if isinstance(error, anthropic.APIStatusError):
+        return error.status_code == 408 or error.status_code >= 500
+    return False
 
 
 def call_model(client, log, run, task_id, system, tools, messages, tool_choice,
@@ -177,8 +181,10 @@ def call_model(client, log, run, task_id, system, tools, messages, tool_choice,
         if not is_retryable(error):
             raise
         first_cost = 0.0
-        if isinstance(error, anthropic.APIConnectionError):
+        if may_be_billed(error):
             first_cost = worst_case_cost(input_tokens)
+        if isinstance(error, anthropic.RateLimitError):
+            time.sleep(RATE_LIMIT_WAIT_SECONDS)
         if find_blocking_limit(input_tokens, money_left - first_cost, deadline):
             raise
     response, cost = send_once(client, log, run, task_id, request, input_tokens)

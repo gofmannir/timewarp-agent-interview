@@ -28,8 +28,9 @@ class FakeUsage:
 
 
 class FakeResponse:
-    def __init__(self, cost):
+    def __init__(self, cost, content=()):
         self.usage = usage(cost=cost)
+        self.content = None if content is None else list(content)
 
 
 class FakeClient:
@@ -76,6 +77,13 @@ def log(tmp_path):
     return SpendLog(tmp_path / "runs" / "spend.jsonl")
 
 
+@pytest.fixture(autouse=True)
+def sleeps(monkeypatch):
+    waited = []
+    monkeypatch.setattr(llm.time, "sleep", waited.append)
+    return waited
+
+
 def call(client, log, input_tokens=INPUT_TOKENS, money_left=1.0, seconds_left=1000):
     return call_model(
         client,
@@ -102,6 +110,11 @@ def test_reported_cost_wins():
 
 def test_cost_from_tokens():
     assert usage_cost(usage(input_tokens=10_000, output_tokens=1_000)) == pytest.approx(0.0015)
+
+
+def test_zero_reported_cost_is_not_trusted():
+    fields = usage(cost=0, input_tokens=10_000, output_tokens=1_000)
+    assert usage_cost(fields) == pytest.approx(0.0015)
 
 
 def test_cost_from_cached_tokens():
@@ -197,12 +210,24 @@ def test_only_one_retry(log):
 @pytest.mark.parametrize(
     "error",
     [
-        status_error(anthropic.RateLimitError, 429),
+        status_error(anthropic.APIStatusError, 408),
         status_error(anthropic.InternalServerError, 500),
         status_error(anthropic.APIStatusError, 529),
     ],
 )
-def test_rejected_call_is_retried_and_not_charged(log, error):
+def test_server_failure_is_charged_then_retried(log, error, sleeps):
+    client = FakeClient([error, FakeResponse(0.002)])
+
+    response, cost = call(client, log)
+
+    assert client.calls == 2
+    assert cost == pytest.approx(WORST + 0.002)
+    assert log.total() == pytest.approx(WORST + 0.002)
+    assert sleeps == []
+
+
+def test_rate_limit_waits_and_is_not_charged(log, sleeps):
+    error = status_error(anthropic.RateLimitError, 429)
     client = FakeClient([error, FakeResponse(0.002)])
 
     response, cost = call(client, log)
@@ -210,14 +235,49 @@ def test_rejected_call_is_retried_and_not_charged(log, error):
     assert client.calls == 2
     assert cost == pytest.approx(0.002)
     assert log.total() == pytest.approx(0.002)
+    assert sleeps == [llm.RATE_LIMIT_WAIT_SECONDS]
+    assert llm.RATE_LIMIT_WAIT_SECONDS == 5
 
 
-def test_no_retry_on_bad_request(log):
-    client = FakeClient([status_error(anthropic.BadRequestError, 400)])
-    with pytest.raises(anthropic.BadRequestError):
+def test_deadline_includes_the_rate_limit_wait(log, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(llm.time, "time", lambda: now[0])
+    monkeypatch.setattr(llm.time, "sleep", lambda seconds: now.append(now.pop() + seconds))
+    error = status_error(anthropic.RateLimitError, 429)
+    client = FakeClient([error, FakeResponse(0.002)])
+
+    with pytest.raises(anthropic.RateLimitError):
+        call_model(client, log, "r", 1, "s", [], [], {}, 100, 1.0, deadline=1047.0)
+
+    assert client.calls == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        status_error(anthropic.BadRequestError, 400),
+        status_error(anthropic.AuthenticationError, 401),
+        status_error(anthropic.PermissionDeniedError, 403),
+        status_error(anthropic.ConflictError, 409),
+    ],
+)
+def test_refused_call_is_free_and_not_retried(log, error):
+    client = FakeClient([error, FakeResponse(0.002)])
+    with pytest.raises(type(error)):
         call(client, log)
     assert client.calls == 1
     assert log.total() == 0
+
+
+def test_reply_without_content_is_charged_and_not_retried(log):
+    client = FakeClient([FakeResponse(0.002, content=None), FakeResponse(0.002)])
+
+    with pytest.raises(RuntimeError, match="the model reply has no content"):
+        call(client, log)
+
+    assert client.calls == 1
+    assert log.total("test-run", 7) == pytest.approx(WORST)
+    assert '"ok"' not in log.path.read_text()
 
 
 def test_no_retry_without_money_after_timeout(log):
@@ -311,6 +371,14 @@ def test_make_client_reads_key_from_env_file(tmp_path, monkeypatch):
     assert client.max_retries == 0
     assert client.timeout == config.CALL_TIMEOUT_SECONDS
     assert str(client.base_url).startswith(config.BASE_URL)
+
+
+def test_make_client_strips_the_key(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", " fake-key\n")
+
+    client = make_client()
+
+    assert client.auth_token == "fake-key"
 
 
 def test_make_client_without_key(tmp_path, monkeypatch):
