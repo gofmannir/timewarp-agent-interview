@@ -11,6 +11,7 @@ PART_SIZE = 8000
 TIMEOUT_MS = 10_000
 POPUP_WAIT_MS = 300
 SHOP_CAP = 50
+NEWS_CAP = 1000
 WIKI_CAP = 20
 MAX_SENTENCES = 10
 MAX_SENTENCE_LENGTH = 300
@@ -21,6 +22,15 @@ TINY_GIF = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAI
 DATE_PATTERN = r"\d{4}-\d{2}-\d{2}"
 PRICE_PATTERN = r"\$\d[\d,.]*(?: to \$\d[\d,.]*)?"
 
+# The pages repeat the query before the total, so each pattern includes the words around it.
+NEWS_TOTAL_PATTERN = r'" - Found (\d[\d,]*) results?'
+SHOP_TOTAL_PATTERN = r"(?:Showing \d+-\d+ of|Total results:) (\d[\d,]*)"
+
+NEWS_LINKS = 'a[href^="/news/"]'
+SHOP_LINKS = 'a[href*="/item_page/"]'
+# The session is the first part of a shop path, or the one right after the route name.
+SHARED_SESSION_IN_PATH = r"^(/[a-z_]+)?/abc(?=/|$)"
+
 # Returns the visible text of the page and tags every clickable element with a number.
 NUMBER_ELEMENTS_JS = r"""() => {
   document.querySelectorAll('[data-agent-id]').forEach(el => el.removeAttribute('data-agent-id'));
@@ -30,7 +40,7 @@ NUMBER_ELEMENTS_JS = r"""() => {
   function addNumber(el, label) {
     count += 1;
     el.setAttribute('data-agent-id', count);
-    text += ' ' + label.replace(/\s+/g, ' ').trim() + ' [' + count + ']';
+    text += label.replace(/\s+/g, ' ').trim() + ' [' + count + ']';
   }
 
   function visit(node) {
@@ -45,10 +55,15 @@ NUMBER_ELEMENTS_JS = r"""() => {
     if (tag === 'BUTTON' || (tag === 'A' && node.hasAttribute('href'))) {
       const image = node.querySelector('img[alt]');
       const label = node.innerText.trim() || node.getAttribute('aria-label') || (image && image.alt);
-      if (label) addNumber(node, label);
+      if (!label) return;
+      // A link gets no extra space, or words like anti<a>matter</a> would be split.
+      if (tag === 'BUTTON' || /^\s/.test(node.textContent)) text += ' ';
+      addNumber(node, label);
+      if (tag === 'A' && /\s$/.test(node.textContent)) text += ' ';
       return;
     }
     if (tag === 'INPUT' && node.type === 'hidden') return;
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) text += ' ';
     if (tag === 'INPUT' && (node.type === 'submit' || node.type === 'button')) {
       addNumber(node, node.value || node.type);
       return;
@@ -170,6 +185,7 @@ class BrowserTools:
         self.page = page
         self.shop_session = shop_session
         self.shop_is_open = False
+        self.blocked_url = None
 
         urls = Sites().urls
         self.wiki_url = urls["wiki"]
@@ -193,6 +209,8 @@ class BrowserTools:
             return f"ERROR: there is no element [{number}] on this page, read it again with open_page"
 
         self.popups.clear()
+        self.blocked_url = None
+        url_before = self.page.url
         element.click()
         # A new tab is reported slightly after the click returns.
         self.page.wait_for_timeout(POPUP_WAIT_MS)
@@ -203,6 +221,11 @@ class BrowserTools:
             url = popup.url
             popup.close()
             self.page.goto(self._prepare_url(url))
+        elif self.blocked_url and self.page.url == url_before:
+            return (
+                f"ERROR: that link leads to {self.blocked_url}, which is not allowed. "
+                "You are still on the same page."
+            )
         self.page.wait_for_load_state()
         return self._read_part(1)
 
@@ -263,7 +286,9 @@ class BrowserTools:
             return tools[name](**arguments)
         except Exception as error:
             # Playwright errors carry a long call log that would only waste tokens.
-            return f"ERROR: {str(error).splitlines()[0]}"
+            lines = str(error).strip().splitlines()
+            message = lines[0] if lines else type(error).__name__
+            return f"ERROR: {message}"
 
     def _remember_popup(self, popup):
         self.popups.append(popup)
@@ -271,7 +296,11 @@ class BrowserTools:
     def _filter_request(self, route):
         request = route.request
         is_local = urlsplit(request.url).netloc in self.allowed_hosts
-        if not is_local or request.resource_type in ("media", "font"):
+        if not is_local and request.is_navigation_request():
+            self.blocked_url = request.url
+            # "aborted" keeps the current page instead of showing the browser error page.
+            route.abort("aborted")
+        elif not is_local or request.resource_type in ("media", "font"):
             route.abort()
         elif request.resource_type == "image":
             # An aborted image makes the shop retry it forever and the page never loads.
@@ -281,12 +310,19 @@ class BrowserTools:
 
     def _prepare_url(self, url):
         # page.request skips the route filter, so the host is checked here too.
-        if urlsplit(url).netloc not in self.allowed_hosts:
+        parts = urlsplit(url)
+        if parts.netloc not in self.allowed_hosts:
             raise ValueError("only URLs of the Wiki, News and Shop sites are allowed")
-        if not url.startswith(self.shop_url):
+        if parts.netloc != urlsplit(self.shop_url).netloc:
             return url
+
         self._open_shop_session()
-        return re.sub(r"/abc(?=[/?#]|$)", f"/{self.shop_session}", url)
+        # The shop redirects its bare root to the shared session.
+        if parts.path in ("", "/"):
+            path = f"/{self.shop_session}"
+        else:
+            path = re.sub(SHARED_SESSION_IN_PATH, rf"\g<1>/{self.shop_session}", parts.path)
+        return parts._replace(path=path).geturl()
 
     def _open_shop_session(self):
         # The shop answers with an error until the session home has been visited.
@@ -302,14 +338,31 @@ class BrowserTools:
         return "\n".join(line for line in lines if line)
 
     def _read_part(self, part):
-        text = self._page_text()
-        parts = max(1, math.ceil(len(text) / PART_SIZE))
-        if not 1 <= part <= parts:
-            return f"ERROR: this page has {parts} parts"
-        header = (
-            f"Title: {self.page.title()}\nURL: {self.page.url}\nPart {part} of {parts}"
-        )
-        return header + "\n\n" + text[(part - 1) * PART_SIZE : part * PART_SIZE]
+        parts = self._split_into_parts(self._page_text())
+        if not 1 <= part <= len(parts):
+            return f"ERROR: this page has {len(parts)} parts"
+        header = f"Title: {self.page.title()}\nURL: {self.page.url}\nPart {part} of {len(parts)}"
+        return header + "\n\n" + parts[part - 1]
+
+    def _split_into_parts(self, text):
+        parts = []
+        while len(text) > PART_SIZE:
+            cut = self._find_cut(text)
+            parts.append(text[:cut])
+            text = text[cut:].lstrip()
+        parts.append(text)
+        return parts
+
+    def _find_cut(self, text):
+        # A line break is best, but not one so early that the part is almost empty.
+        cut = text.rfind("\n", PART_SIZE // 2, PART_SIZE + 1)
+        if cut != -1:
+            return cut
+        cut = text.rfind(" ", 0, PART_SIZE + 1)
+        # Keep a number like [6] in the same part as its label.
+        if text[cut + 1:cut + 2] == "[":
+            cut = text.rfind(" ", 0, cut)
+        return cut if cut > 0 else PART_SIZE
 
     def _search_wiki(self, query, page):
         if page > 1:
@@ -345,74 +398,86 @@ class BrowserTools:
         return "\n".join([summary] + lines)
 
     def _search_news(self, query, page):
-        def page_url(number):
-            return f"{self.news_url}/search?q={quote(query, safe='')}&page={number}"
+        search_url = f"{self.news_url}/search?q={quote(query, safe='')}&page="
+        # Page 1 is always read first: it tells the page size, which changes between
+        # UI versions, and the news site silently shows its last page for larger numbers.
+        self.page.goto(search_url + "1")
+        total = self._read_total(NEWS_TOTAL_PATTERN)
+        if total == 0:
+            return f'News search "{query}": 0 results'
+        results = self._read_results(NEWS_LINKS, DATE_PATTERN)
+        page_size = len(results)
+        pages = self._count_pages(total, page_size)
+        if page > pages:
+            return f"ERROR: page {page} does not exist, the last page is {pages}"
+        if page > 1:
+            self.page.goto(search_url + str(page))
+            results = self._read_results(NEWS_LINKS, DATE_PATTERN)
 
-        def describe(result):
-            date = re.search(DATE_PATTERN, result["context"])
-            date_text = f" ({date.group()})" if date else ""
-            return f"{result['title']}{date_text} - {result['url']}"
-
-        selector = 'a[href^="/news/"]'
-        return self._search_pages(
-            "News", query, page, page_url, selector, DATE_PATTERN, describe
-        )
+        lines = [f'News search "{query}": {total} results, page {page} of {pages}']
+        first_position = (page - 1) * page_size + 1
+        for position, result in enumerate(results, start=first_position):
+            lines.append(self._news_line(position, result))
+        if total >= NEWS_CAP:
+            lines.append(
+                f"WARNING: the news search returns at most {NEWS_CAP} results, "
+                "the real total may be higher"
+            )
+        return "\n".join(lines)
 
     def _search_shop(self, query, page):
         # Same word list the shop builds from its own search form.
         words = query.replace("/", " ").lower().split(" ")
+        keywords = quote(str(words), safe="")
+        search_url = f"{self.shop_url}/search_results/{self.shop_session}/{keywords}/"
 
-        def page_url(number):
-            self._open_shop_session()
-            keywords = quote(str(words), safe="")
-            return f"{self.shop_url}/search_results/{self.shop_session}/{keywords}/{number}"
-
-        def describe(result):
-            title = result["title"]
-            price = re.search(PRICE_PATTERN, result["context"].replace(title, ""))
-            price_text = price.group() if price else "price unknown"
-            return f"{title[:MAX_TITLE_LENGTH]} - {price_text} - {result['url']}"
-
-        selector = 'a[href*="/item_page/"]'
-        return self._search_pages(
-            "Shop", query, page, page_url, selector, PRICE_PATTERN, describe
-        )
-
-    def _search_pages(
-        self, site_name, query, page, page_url, selector, pattern, describe
-    ):
-        # Page 1 is always read first: it tells the page size, which changes between
-        # UI versions, and the news site silently shows its last page for larger numbers.
-        self.page.goto(page_url(1))
-        count = re.search(r"([\d,]+) results?", self.page.inner_text("body"))
-        if not count:
-            return "ERROR: cannot read the number of results"
-        total = int(count.group(1).replace(",", ""))
+        self._open_shop_session()
+        # Page 1 is always read first: it tells the page size.
+        self.page.goto(search_url + "1")
+        total = self._read_total(SHOP_TOTAL_PATTERN)
         if total == 0:
-            return f'{site_name} search "{query}": 0 results'
-
-        results = self._read_results(selector, pattern)
+            return f'Shop search "{query}": 0 results'
+        results = self._read_results(SHOP_LINKS, PRICE_PATTERN)
         page_size = len(results)
-        if page_size == 0:
-            return "ERROR: cannot read the results"
-        pages = math.ceil(total / page_size)
+        pages = self._count_pages(total, page_size)
         if page > pages:
-            return f"ERROR: there are only {pages} pages of results"
+            return f"ERROR: page {page} does not exist, the last page is {pages}"
         if page > 1:
-            self.page.goto(page_url(page))
-            results = self._read_results(selector, pattern)
+            self.page.goto(search_url + str(page))
+            results = self._read_results(SHOP_LINKS, PRICE_PATTERN)
 
-        lines = [
-            f'{site_name} search "{query}": {total} results, page {page} of {pages}'
-        ]
-        for position, result in enumerate(results, start=(page - 1) * page_size + 1):
-            lines.append(f"{position}. {describe(result)}")
-        if site_name == "Shop" and total >= SHOP_CAP:
+        lines = [f'Shop search "{query}": {total} results, page {page} of {pages}']
+        first_position = (page - 1) * page_size + 1
+        for position, result in enumerate(results, start=first_position):
+            lines.append(self._shop_line(position, result))
+        if total >= SHOP_CAP:
             lines.append(
                 f"WARNING: the shop returns at most {SHOP_CAP} products, "
                 "the real total may be higher"
             )
         return "\n".join(lines)
+
+    def _read_total(self, pattern):
+        match = re.search(pattern, self.page.inner_text("body"))
+        if not match:
+            raise ValueError("cannot read the number of results")
+        return int(match.group(1).replace(",", ""))
+
+    def _count_pages(self, total, page_size):
+        if page_size == 0:
+            raise ValueError("cannot read the results")
+        return math.ceil(total / page_size)
+
+    def _news_line(self, position, result):
+        date = re.search(DATE_PATTERN, result["context"])
+        date_text = f" ({date.group()})" if date else ""
+        return f"{position}. {result['title']}{date_text} - {result['url']}"
+
+    def _shop_line(self, position, result):
+        title = result["title"]
+        price = re.search(PRICE_PATTERN, result["context"].replace(title, ""))
+        price_text = price.group() if price else "price unknown"
+        return f"{position}. {title[:MAX_TITLE_LENGTH]} - {price_text} - {result['url']}"
 
     def _read_results(self, selector, pattern):
         links = self.page.evaluate(READ_RESULTS_JS, [selector, pattern])

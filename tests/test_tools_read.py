@@ -178,3 +178,93 @@ def test_result_without_date_or_price(tools):
     tools.page.set_content('<a href="/news/Only one">Only one</a>')
     results = tools._read_results('a[href^="/news/"]', r"\d{4}-\d{2}-\d{2}")
     assert [result["title"] for result in results] == ["Only one"]
+
+
+@pytest.mark.parametrize(
+    "site, query, summary",
+    [
+        ("news", "2008 results", 'News search "2008 results": 1000 results, page 1 of 100'),
+        ("shop", "100 results", 'Shop search "100 results": 50 results, page 1 of 5'),
+    ],
+)
+def test_total_is_not_read_from_the_query(tools, site, query, summary):
+    assert tools.search(site, query).splitlines()[0] == summary
+
+
+def test_error_without_message(tools):
+    def fail(text):
+        raise ValueError()
+
+    tools.find_in_page = fail
+    assert tools.run("find_in_page", {"text": "x"}) == "ERROR: ValueError"
+
+
+@pytest.mark.parametrize("root", ["", "/"])
+def test_shop_root_opens_own_session(tools, root):
+    tools.open_page(SHOP + root)
+    assert tools.page.url == SHOP + "/test-read"
+
+
+def test_shop_keyword_equal_to_shared_session_is_kept(tools):
+    tools.open_page(SHOP + "/search_results/abc/abc/1")
+    assert tools.page.url == SHOP + "/search_results/test-read/abc/1"
+
+
+def test_click_to_blocked_host_keeps_the_page(tools):
+    tools.open_page(WIKI + "/wiki/Physics")
+    tools.page.set_content('<p>Before</p><a href="https://example.com">go</a>')
+    url_before = tools.page.url
+    tools.find_in_page("go")
+    text = tools.run("click", {"number": 1})
+    assert text.startswith("ERROR:") and "https://example.com" in text
+    assert tools.page.url == url_before
+    assert "whole word: 1" in tools.find_in_page("Before")
+
+
+def test_news_cap_warning(tools):
+    text = tools.search("news", "president")
+    assert "1000 results" in text and "WARNING" in text
+    assert "WARNING" not in tools.search("news", "Iran")
+
+
+def test_links_do_not_add_spaces(tools):
+    tools.page.set_content(
+        '<p>A (<a href="#">ship</a>) made of anti<a href="#">matter</a>.</p>'
+    )
+    assert "whole word: 1" in tools.find_in_page("(ship)")
+    assert "whole word: 1" in tools.find_in_page("antimatter")
+
+
+def test_buttons_and_fields_keep_their_space(tools):
+    tools.page.set_content('<p>Name:<input name="q"><button>Go</button></p>')
+    assert "Name: field" in tools.find_in_page("Name")
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        "<p>" + '<a href="#">word</a> ' * 3000 + "</p>",
+        "<p>a line with <a href='#'>a link</a></p>" * 900,
+        "<p>" + "x" * 20000 + "</p>",
+    ],
+    ids=["one long line", "many lines", "no spaces"],
+)
+def test_parts_are_cut_between_words(tools, html):
+    tools.page.set_content(html)
+    full_text = tools._page_text()
+    first = tools._read_part(1)
+    count = int(re.search(r"Part 1 of (\d+)", first).group(1))
+    bodies = [tools._read_part(n).split("\n\n", 1)[1] for n in range(1, count + 1)]
+
+    assert "".join("".join(bodies).split()) == "".join(full_text.split())
+    if " " in full_text:
+        assert [word for body in bodies for word in body.split()] == full_text.split()
+    for body in bodies:
+        assert len(body) <= PART_SIZE
+        assert not re.match(r"\[?\d*\]|\[\d", body)
+        assert not re.search(r"\[\d*$", body)
+
+
+def test_past_the_only_page(tools):
+    text = tools.search("shop", "sardine", page=2)
+    assert text == "ERROR: page 2 does not exist, the last page is 1"
