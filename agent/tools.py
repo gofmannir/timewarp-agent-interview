@@ -4,7 +4,7 @@ import ast
 import base64
 import math
 import re
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 from twkit import Sites
 
@@ -206,16 +206,19 @@ TOOL_SCHEMAS = [
     _tool_schema(
         "place_order",
         "Buy one product of the shop and get the confirmation code. Use it only when the "
-        "question asks for an order. Pass the options that the question asks for. If the "
-        "question does not specify them, set without_options to true instead of picking "
-        "values yourself. Nothing is ordered if an option is missing or does not exist: "
-        "the answer then lists the available values.",
+        "question asks for an order. Pass the options that the question specifies. If it "
+        "does not specify some or all of them, set leave_others_unset to true instead of "
+        "picking values yourself. Nothing is ordered if a given option does not exist, or "
+        "if options are missing and leave_others_unset is false: the answer then lists "
+        "the available values.",
         {
             "product_url": _text_schema("URL of the product page"),
             "options": _options_schema(
                 'Option names and values as shown on the product page, like {"color": "red"}'
             ),
-            "without_options": _boolean_schema("Order without choosing any option"),
+            "leave_others_unset": _boolean_schema(
+                "Order with only the given options and leave all other options unchosen"
+            ),
         },
         ["product_url"],
     ),
@@ -241,6 +244,7 @@ class BrowserTools:
         self.popups = []
         page.on("popup", self._remember_popup)
         page.set_default_timeout(TIMEOUT_MS)
+        page.set_default_navigation_timeout(TIMEOUT_MS)
         # Routing the context, not only the page, also covers popups.
         page.context.route("**/*", self._filter_request)
 
@@ -252,6 +256,9 @@ class BrowserTools:
         element = self._numbered_element(number)
         if element.count() == 0:
             return self._missing_element(number)
+        # Buying only through place_order keeps its checks from being skipped.
+        if self._is_in_buy_form(element):
+            return "ERROR: to buy, use place_order"
 
         self.popups.clear()
         self.blocked_url = None
@@ -282,43 +289,17 @@ class BrowserTools:
         return f'Wrote "{text}" in field [{number}]. To submit, click the button of the form.'
 
     def place_order(
-        self, product_url: str, options: dict | None = None, without_options: bool = False
+        self, product_url: str, options: dict | None = None, leave_others_unset: bool = False
     ) -> str:
-        options = options or {}
-        if without_options and options:
-            return "ERROR: pass either options or without_options=True, not both"
-
-        url = self._clean_product_url(product_url)
-        if url is None:
-            return "ERROR: this is not the URL of a shop product page, nothing was ordered"
-        self.page.goto(url)
-        if not self._is_on_product(url):
-            return "ERROR: this product page cannot be opened, nothing was ordered"
-
-        available = self._read_options()
-        chosen = {}
-        if not without_options:
-            problem = self._find_option_problem(options, available)
-            if problem:
-                return self._refuse_order(problem, available)
-            chosen = self._match_values(options, available)
-            for name, value in chosen.items():
-                if not self._choose_option(name, value):
-                    return f"ERROR: cannot choose {name}={value}, nothing was ordered"
-
-        # The last check before buying: a value with "/" for example breaks the shop page.
-        if not self._is_on_product(url) or self._options_in_buy_form() != chosen:
-            return "ERROR: the shop did not keep the chosen options, nothing was ordered"
-        product = self.page.title()
-        code = self._buy()
-        if code is None:
-            return "ERROR: the order was sent but no confirmation code can be read"
-        return (
-            f"Order placed. Confirmation code: {code}\n"
-            f"Product: {product}\n"
-            f"URL: {url}\n"
-            f"Options: {self._describe_options(chosen)}"
-        )
+        if options is None:
+            options = {}
+        if not isinstance(options, dict):
+            return 'ERROR: options must be an object like {"color": "red"}, nothing was ordered'
+        try:
+            return self._order_product(product_url, options, leave_others_unset)
+        except Exception as error:
+            # _buy handles its own failures, so here the button was never pressed.
+            return f"ERROR: {self._error_message(error)}. Nothing was ordered."
 
     def find_in_page(self, text: str) -> str:
         wanted = " ".join(text.split())
@@ -378,16 +359,43 @@ class BrowserTools:
         try:
             return tools[name](**arguments)
         except Exception as error:
-            # Playwright errors carry a long call log that would only waste tokens.
-            lines = str(error).strip().splitlines()
-            message = lines[0] if lines else type(error).__name__
-            return f"ERROR: {message}"
+            message = f"ERROR: {self._error_message(error)}"
+            # place_order catches its own errors: only bad arguments can arrive here.
+            if name == "place_order":
+                message += ". Nothing was ordered."
+            return message
+
+    def _error_message(self, error):
+        # Playwright errors carry a long call log that would only waste tokens.
+        lines = str(error).strip().splitlines()
+        return lines[0] if lines else type(error).__name__
 
     def _numbered_element(self, number):
         return self.page.locator(f'[data-agent-id="{int(number)}"]')
 
     def _missing_element(self, number):
         return f"ERROR: there is no element [{number}] on this page, read it again with open_page"
+
+    def _is_in_buy_form(self, element):
+        return element.evaluate("(el, form) => el.closest(form) !== null", BUY_FORM)
+
+    def _order_product(self, product_url, options, leave_others_unset):
+        url = self._clean_product_url(product_url)
+        if url is None:
+            return "ERROR: this is not the URL of a shop product page, nothing was ordered"
+        self.page.goto(url)
+        if not self._is_on_product(url):
+            return "ERROR: this product page cannot be opened, nothing was ordered"
+
+        available = self._read_options()
+        chosen, problem = self._match_options(options, available)
+        if problem is None and not leave_others_unset:
+            problem = self._find_missing(chosen, available)
+        if problem:
+            return self._refuse_order(problem, available)
+        if not self._choose_options(url, chosen):
+            return "ERROR: the shop did not keep the chosen options, nothing was ordered"
+        return self._buy(url, chosen, available)
 
     def _clean_product_url(self, product_url):
         url = self._prepare_url(product_url)
@@ -413,47 +421,63 @@ class BrowserTools:
             options.setdefault(name, []).append(radio.get_attribute("value"))
         return options
 
-    def _find_option_problem(self, options, available):
-        for name, value in options.items():
-            if name not in available:
-                return f"there is no option '{name}'"
-            if self._find_value(value, available[name]) is None:
-                return f"'{value}' is not a value of {name}"
-        missing = [name for name in available if name not in options]
-        if missing:
-            return "no value given for " + ", ".join(missing)
-        return None
-
-    def _find_value(self, wanted, values):
-        for value in values:
-            if value.strip().lower() == str(wanted).strip().lower():
-                return value
-        return None
-
-    def _match_values(self, options, available):
-        # The shop needs each value spelled exactly as on the page.
+    def _match_options(self, options, available):
+        # The shop needs names and values spelled exactly as on the page.
         chosen = {}
-        for name, value in options.items():
-            chosen[name] = self._find_value(value, available[name])
-        return chosen
+        for given_name, given_value in options.items():
+            name = self._find_match(given_name, available)
+            if name is None:
+                return chosen, f"there is no option '{given_name}'"
+            if name in chosen:
+                return chosen, f"option '{name}' is given twice"
+            value = self._find_match(given_value, available[name])
+            if value is None:
+                return chosen, f"'{given_value}' is not a value of {name}"
+            chosen[name] = value
+        return chosen, None
+
+    def _find_match(self, wanted, texts):
+        for text in texts:
+            if text.strip().lower() == str(wanted).strip().lower():
+                return text
+        return None
+
+    def _unset_options(self, chosen, available):
+        return [name for name in available if name not in chosen]
+
+    def _find_missing(self, chosen, available):
+        missing = self._unset_options(chosen, available)
+        if not missing:
+            return None
+        return (
+            f"no value given for {', '.join(missing)}. If the question specifies a value, "
+            "give it in options, otherwise set leave_others_unset to true"
+        )
 
     def _refuse_order(self, problem, available):
         lines = [f"NOT ORDERED: {problem}."]
         if not available:
-            lines.append("This product has no options, order it with without_options=True.")
+            lines.append("This product has no options, call place_order without options.")
         else:
             lines.append("Available options:")
         for name, values in available.items():
             lines.append(f"{name}: {', '.join(values)}")
         return "\n".join(lines)
 
+    def _choose_options(self, product_url, chosen):
+        for name, value in chosen.items():
+            if not self._choose_option(name, value):
+                return False
+        # A value with "/" for example breaks the shop page, so check before buying.
+        return self._is_on_product(product_url) and self._options_in_buy_form() == chosen
+
     def _choose_option(self, name, value):
         # Comparing attributes avoids building a selector from values that contain quotes.
         for radio in self.page.locator(OPTION_RADIOS).all():
             if radio.get_attribute("name") == name and radio.get_attribute("value") == value:
-                # Choosing a radio loads the product page again with that option added.
-                with self.page.expect_navigation():
-                    radio.click()
+                # Not a click: with a quote in some value the shop script fails and the
+                # radios stop reacting. Opening data-url is all that a click would do.
+                self.page.goto(urljoin(self.page.url, radio.get_attribute("data-url")))
                 return True
         return False
 
@@ -463,10 +487,34 @@ class BrowserTools:
         options_text = unquote(action.split("/", 4)[4])
         return ast.literal_eval(options_text)
 
-    def _buy(self):
-        self.page.locator(BUY_FORM).locator('button, input[type="submit"]').click()
-        self.page.wait_for_url("**/done/**")
-        codes = re.findall(CODE_PATTERN, self.page.inner_text("body"))
+    def _buy(self, url, chosen, available):
+        button = self.page.locator(BUY_FORM).locator('button, input[type="submit"]')
+        # A trial click fails without pressing if the button cannot be used.
+        button.click(trial=True)
+        product = self.page.title()
+        code = self._press_and_read_code(button)
+        if code is None:
+            return (
+                "ERROR: the buy button was pressed, so the order may have been sent, but no "
+                "confirmation code could be read. Do not call place_order again blindly: "
+                "first check the current page with find_in_page."
+            )
+        unset = ", ".join(self._unset_options(chosen, available)) or "none"
+        return (
+            f"Order placed. Confirmation code: {code}\n"
+            f"Product: {product}\n"
+            f"URL: {url}\n"
+            f"Options: {self._describe_options(chosen)}\n"
+            f"Options left unset: {unset}"
+        )
+
+    def _press_and_read_code(self, button):
+        try:
+            button.click()
+            self.page.wait_for_url("**/done/**")
+            codes = re.findall(CODE_PATTERN, self.page.inner_text("body"))
+        except Exception:
+            return None
         if len(codes) != 1:
             return None
         return codes[0]
