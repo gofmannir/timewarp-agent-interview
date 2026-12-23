@@ -38,6 +38,7 @@ Rules:
 - check every condition in the question before acting.
 - order only if the question asks for it.
 - start the answer with the final result: the first sentence must give everything the question asks for.
+- if the question gives a format for the answer, start directly with that format, without an introduction.
 - if the question asks yes or no, or whether something exists, the first word is Yes or No.
 - put the checks and the steps you followed after the first sentence, never before it.
 - If the information, page or product does not exist on the sites, say so clearly.
