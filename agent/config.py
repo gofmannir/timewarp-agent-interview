@@ -1,6 +1,7 @@
 MODEL = "anthropic/claude-haiku-5.5"
 BASE_URL = "https://openrouter.ai/api"
 
+# USD per million tokens.
 PRICE_INPUT, PRICE_OUTPUT = 0.10, 0.50
 PRICE_CACHE_READ, PRICE_CACHE_WRITE = 0.01, 0.125
 
