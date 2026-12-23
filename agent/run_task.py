@@ -15,7 +15,6 @@ from agent.tools import BrowserTools
 from twkit import Sites, load
 
 RUNS_DIR = Path(__file__).resolve().parent.parent / "runs"
-UI_VERSION = 1
 ANSWER_PREVIEW = 80
 # With any of these set, the benchmark could call a paid judge model.
 JUDGE_VARIABLES = ("OPENAI_API_KEY", "TW_JUDGE", "TW_JUDGE_MODEL", "TW_JUDGE_BASE_URL")
@@ -64,8 +63,8 @@ def check_can_run(task, confirm_heldout, log):
         refuse(f"task {task.id} is held out, add --confirm-heldout to run it")
     if log.total() + config.TASK_MAX_COST > config.DEV_BUDGET:
         refuse(f"budget: {log.total():.4f} of {config.DEV_BUDGET:.2f} USD already spent")
-    if Sites.running_version() != UI_VERSION:
-        refuse(f"the sites are not running at version {UI_VERSION}")
+    if Sites.running_version() != config.UI_VERSION:
+        refuse(f"the sites are not running at version {config.UI_VERSION}")
 
 
 def create_client():
@@ -99,7 +98,7 @@ def run_in_browser(client, task, run, log):
 def add_task_fields(result, task):
     result["task_id"] = task.id
     result["split"] = task.split
-    result["ui_version"] = UI_VERSION
+    result["ui_version"] = config.UI_VERSION
     result["status"] = "error" if result["error"] else "completed"
     result["passed"] = None
     result["checks"] = [{"reason": "not graded yet"}]

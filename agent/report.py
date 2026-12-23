@@ -1,16 +1,17 @@
+"""Summarize the results of a run: python -m agent.report --run NAME"""
+
 import argparse
 
 import twkit
 from agent import run_eval
 from agent.llm import SpendLog
 
-TOTAL_FIELDS = ["tool_calls", "seconds", "input_tokens", "output_tokens", "cached_tokens", "cost"]
 STATUSES = ["completed", "error", "killed", "crashed", "no result"]
 TEXT_WIDTH = 80
 
 
 def missing_result(task_id):
-    result = {field: 0 for field in TOTAL_FIELDS}
+    result = {field: 0 for field in run_eval.NUMBER_FIELDS}
     result.update(task_id=task_id, split="dev", status="no result", passed=None,
                   answer="", limit_reached=None, error=None)
     return result
@@ -40,7 +41,7 @@ def summarize(results):
                 if result["status"] == "completed" and result["passed"] is None]
     totals = {}
     averages = {}
-    for field in TOTAL_FIELDS:
+    for field in run_eval.NUMBER_FIELDS:
         totals[field] = sum(result[field] for result in finished)
         averages[field] = totals[field] / max(1, len(finished))
     statuses = {status: 0 for status in STATUSES}
@@ -106,7 +107,7 @@ def to_markdown(summary, results):
         "| measure | total | average |",
         "|---|---|---|",
     ]
-    for field in TOTAL_FIELDS:
+    for field in run_eval.NUMBER_FIELDS:
         digits = 4 if field == "cost" else 1
         total = summary["totals"][field]
         average = summary["averages"][field]

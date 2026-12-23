@@ -24,7 +24,7 @@ def note(name, text):
 
 
 note(f"{task_id}.seen", " ".join(sys.argv[5:]))
-note(f"{task_id}.marker", str((folder / f"{task_id}.started").exists()))
+note(f"{task_id}.marker", str((runs / "heldout_started" / str(task_id)).exists()))
 
 
 def spend(cost):
@@ -256,6 +256,7 @@ def test_heldout_started_is_never_restarted(tmp_path, fake):
     (run_dir / "1.json").unlink()
     assert run_eval.tasks_to_run([1, 2], run_dir, "heldout", False) == [2]
     assert run_eval.tasks_to_run([1, 2], run_dir, "heldout", True) == [2]
+    assert run_eval.tasks_to_run([1, 2], tmp_path / "other", "heldout", False) == [2]
 
 
 def test_sites_down_stops_the_run(tmp_path, fake, monkeypatch):

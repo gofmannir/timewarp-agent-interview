@@ -223,7 +223,7 @@ def test_server_failure_is_charged_then_retried(log, error, sleeps):
     assert client.calls == 2
     assert cost == pytest.approx(WORST + 0.002)
     assert log.total() == pytest.approx(WORST + 0.002)
-    assert sleeps == []
+    assert sleeps == [llm.RETRY_WAIT_SECONDS]
 
 
 def test_rate_limit_waits_and_is_not_charged(log, sleeps):
@@ -235,11 +235,11 @@ def test_rate_limit_waits_and_is_not_charged(log, sleeps):
     assert client.calls == 2
     assert cost == pytest.approx(0.002)
     assert log.total() == pytest.approx(0.002)
-    assert sleeps == [llm.RATE_LIMIT_WAIT_SECONDS]
-    assert llm.RATE_LIMIT_WAIT_SECONDS == 5
+    assert sleeps == [llm.RETRY_WAIT_SECONDS]
+    assert llm.RETRY_WAIT_SECONDS == 5
 
 
-def test_deadline_includes_the_rate_limit_wait(log, monkeypatch):
+def test_deadline_includes_the_retry_wait(log, monkeypatch):
     now = [1000.0]
     monkeypatch.setattr(llm.time, "time", lambda: now[0])
     monkeypatch.setattr(llm.time, "sleep", lambda seconds: now.append(now.pop() + seconds))

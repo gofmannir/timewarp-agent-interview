@@ -5,11 +5,16 @@ import time
 from types import SimpleNamespace
 
 import anthropic
-import httpx
+import httpx2
 import pytest
 
 from agent import config, loop, run_task
 from agent.llm import SpendLog
+
+
+@pytest.fixture(autouse=True)
+def no_waiting(monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
 
 
 class Usage:
@@ -258,7 +263,7 @@ def test_api_error_keeps_the_partial_data(tmp_path):
     assert "down" in result["error"]
     assert result["model_calls"] == 1
     assert result["tool_calls"] == 1
-    assert len(result["steps"]) == 1
+    assert [step["type"] for step in result["steps"]] == ["tool", "error"]
     assert result["cost"] > 0.001
 
 
@@ -286,7 +291,7 @@ def test_cut_off_final_reply_is_an_error(tmp_path):
     assert "cut off" in result["error"]
 
 
-REQUEST = httpx.Request("POST", "http://localhost")
+REQUEST = httpx2.Request("POST", "http://localhost")
 
 
 def timeout():
@@ -294,7 +299,7 @@ def timeout():
 
 
 def rejected(status):
-    response = httpx.Response(status, request=REQUEST)
+    response = httpx2.Response(status, request=REQUEST)
     return anthropic.APIStatusError("rejected", response=response, body=None)
 
 
@@ -347,6 +352,8 @@ def test_final_call_after_an_api_failure(tmp_path, failure):
     assert result["answer"] == "42"
     assert result["limit_reached"] is None
     assert result["error"] is None
+    assert result["steps"][0]["type"] == "error"
+    assert type(failure).__name__ in result["steps"][0]["text"]
 
 
 @pytest.mark.parametrize("second", [RuntimeError("second"), reply(tool_block("finish", {}))])

@@ -10,7 +10,7 @@ from dotenv import dotenv_values
 from agent import config
 
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
-RATE_LIMIT_WAIT_SECONDS = 5
+RETRY_WAIT_SECONDS = 5
 
 
 class BudgetError(Exception):
@@ -183,8 +183,8 @@ def call_model(client, log, run, task_id, system, tools, messages, tool_choice,
         first_cost = 0.0
         if may_be_billed(error):
             first_cost = worst_case_cost(input_tokens)
-        if isinstance(error, anthropic.RateLimitError):
-            time.sleep(RATE_LIMIT_WAIT_SECONDS)
+        # At once, the second attempt would often meet the same problem.
+        time.sleep(RETRY_WAIT_SECONDS)
         if find_blocking_limit(input_tokens, money_left - first_cost, deadline):
             raise
     response, cost = send_once(client, log, run, task_id, request, input_tokens)

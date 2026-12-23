@@ -10,9 +10,9 @@ from agent.llm import BudgetError, call_model, is_retryable, worst_case_cost
 from agent.tools import TOOL_SCHEMAS
 
 # Seconds from the start. A normal call ends earlier, so the final call still has time.
-NORMAL_DEADLINE_SECONDS = 270
+NORMAL_DEADLINE_SECONDS = config.TASK_SOFT_SECONDS + config.CALL_TIMEOUT_SECONDS
 # Before the forced kill at TASK_HARD_SECONDS.
-FINAL_DEADLINE_SECONDS = 330
+FINAL_DEADLINE_SECONDS = config.TASK_HARD_SECONDS - 30
 # Room kept for the next answer and for one tool result, so the final call still fits.
 RESULT_TOKENS = 4_000
 CHARS_PER_TOKEN = 3
@@ -201,6 +201,9 @@ def replace_cut_off_reply(state):
 
 
 def answer_after_failure(state, limit, first_error):
+    # Kept in the steps, so an answer given early because of a failure can be explained.
+    text = f"{type(first_error).__name__}: {first_error}"
+    state.result["steps"].append({"type": "error", "text": text})
     try:
         ask_final_answer(state, limit)
     except Exception:

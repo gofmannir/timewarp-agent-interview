@@ -1,3 +1,5 @@
+"""Run many tasks in parallel: python -m agent.run_eval --run NAME --max-cost USD"""
+
 import argparse
 import fcntl
 import json
@@ -92,12 +94,17 @@ def save_requested(run_dir, task_ids):
     write_json(run_dir / "tasks.json", merged)
 
 
+def heldout_marker(task_id):
+    # Outside the run folder, so another run name does not give a second attempt.
+    return RUNS_DIR / "heldout_started" / str(task_id)
+
+
 def tasks_to_run(task_ids, run_dir, split, rerun):
     selected = []
     for task_id in task_ids:
         if split == "heldout":
             # A held-out task gets one attempt only, even if that attempt died.
-            skip = (run_dir / f"{task_id}.started").exists()
+            skip = heldout_marker(task_id).exists()
         else:
             result = read_result(run_dir / f"{task_id}.json")
             skip = not rerun and result is not None and result["status"] == "completed"
@@ -150,7 +157,8 @@ def start_task(task_id, run, log, command, confirm_heldout, lock):
     arguments = command(task_id, run)
     if confirm_heldout:
         arguments.append("--confirm-heldout")
-        (run_dir / f"{task_id}.started").touch()
+        heldout_marker(task_id).parent.mkdir(exist_ok=True)
+        heldout_marker(task_id).touch()
     spent_before = log.total(run, task_id)
     with open(run_dir / f"{task_id}.log", "ab") as output:
         # A new session gives the child its own group, so the browser dies with it.
@@ -173,7 +181,7 @@ def kill_group(process):
 def failed_result(task_id, status, error, seconds, cost):
     split = "dev" if task_id in twkit.load().dev else "heldout"
     return {
-        "task_id": task_id, "split": split, "ui_version": 1, "status": status,
+        "task_id": task_id, "split": split, "ui_version": config.UI_VERSION, "status": status,
         "passed": None, "checks": [], "answer": "", "limit_reached": None,
         "error": error, "tool_calls": 0, "model_calls": 0, "seconds": seconds,
         "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cost": cost,
@@ -248,8 +256,8 @@ def schedule(task_ids, run, max_cost, parallel, command, confirm_heldout, log, l
                 return "interrupted"
             if waiting and not stop_reason and len(running) < parallel:
                 if has_money(log, run, running, launch_start, max_cost):
-                    if twkit.Sites.running_version() != 1:
-                        stop_reason = "the sites are not running at UI version 1"
+                    if twkit.Sites.running_version() != config.UI_VERSION:
+                        stop_reason = f"the sites are not running at UI version {config.UI_VERSION}"
                     else:
                         task = start_task(waiting.pop(0), run, log, command,
                                           confirm_heldout, lock)
